@@ -1,0 +1,7 @@
+interface:
+  display_name: "模型自动恢复"
+  short_description: "每轮自动核对模型，发现偏差时尝试通过 Sol Low 切回所选模型"
+  default_prompt: "请检查 $model-bounce 的自动恢复是否已启用。"
+
+policy:
+  allow_implicit_invocation: true
