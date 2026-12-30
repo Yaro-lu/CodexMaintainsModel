@@ -1,4 +1,4 @@
-# Codex Stop hook. No transcript text is sent to other processes.
+# Codex SessionStart and Stop hooks. No transcript text is sent to other processes.
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -16,46 +16,28 @@ function Get-ModelLabel([string]$text) {
 }
 
 function Test-ModelDrift($event) {
-    if ($event.hook_event_name -ne 'Stop' -or $event.stop_hook_active -or $event.agent_type -eq 'subagent') { return }
+    if ($event.stop_hook_active -or $event.agent_type -eq 'subagent') { return }
+    if ($event.hook_event_name -eq 'SessionStart' -and $event.source -eq 'startup') {
+        return @{hookSpecificOutput = @{
+            hookEventName = 'SessionStart'
+            additionalContext = '本次新会话首次处理任务前，先按 $model-bounce 做一次只读 check。仅 recover 时暂停原任务，按技能核实后往返一次，恢复成功再续做未完成的部分。其他结果或无法核实时不切换。尊重用户改选和叫停。每轮末行如实写当前模型。'
+        }}
+    }
+    if ($event.hook_event_name -ne 'Stop') { return }
     $id = [guid]::Parse($event.session_id).ToString()
     $turn = [guid]::Parse($event.turn_id).ToString()
     $path = $event.transcript_path
     if ([IO.Path]::GetFileName($path) -notlike "rollout-*-$id.jsonl") { return }
-    $reader = [IO.StreamReader]::new([IO.File]::Open($path,'Open','Read','ReadWrite, Delete'))
-    try {
-        while ($null -ne ($line = $reader.ReadLine())) {
-            if ($line -match '^\{"timestamp":"[^"]+",(?:"ordinal":\d+,)?"type":"event_msg","payload":\{"type":"thread_settings_applied",') {
-                $item = ($line | ConvertFrom-Json -Depth 100).payload
-                if ($item.thread_id -ne $id) { return }
-                $setting = $item.thread_settings
-                if ($active -and ($setting.model -ne $target -or $setting.reasoning_effort -ne $effort)) { return }
-            } elseif ($line -match '^\{"timestamp":"[^"]+",(?:"ordinal":\d+,)?"type":"turn_context",') {
-                $ctx = ($line | ConvertFrom-Json -Depth 100).payload
-                if ($ctx.turn_id -ne $turn) {
-                    if ($active) { return }
-                    continue
-                }
-                if (!$active) {
-                    $target = $setting.model
-                    $effort = $setting.reasoning_effort
-                    $active = $true
-                }
-            } elseif ($active -and $line -match '^\{"timestamp":"[^"]+",(?:"ordinal":\d+,)?"type":"token_usage_record",') {
-                $usage = ($line | ConvertFrom-Json).payload
-                if ($usage.turn_id -eq $turn -and $usage.thread_id -eq $id -and $usage.model) { $reported = $usage.model }
-            } elseif ($active -and $line -match '"(text|message)":"\[bounce:(back|done|auto)\]') {
-                return
-            }
-        }
-    } finally { $reader.Dispose() }
-    if (!$active -or !$ctx.model -or $target -notmatch '^gpt-[a-z0-9.-]+$' -or
-        $effort -notin @('low','medium','high','xhigh','max','ultra')) { return }
-    if ($target -eq 'gpt-6.2-sol' -and $effort -eq 'low') { return }
+    . (Join-Path $PSScriptRoot 'routing.ps1')
+    $state = Get-BounceState $path $id
+    if ($state.turn.turn_id -ne $turn) { return }
+    $target = $state.selected.model
+    $effort = $state.selected.reasoning_effort
     $label = Get-ModelLabel $event.last_assistant_message
-    if ($ctx.model -ne $target -or ($reported -and $reported -ne $target) -or ($label -and $label -ne $target)) {
+    if ((Get-BounceAction $state $label) -eq 'recover') {
         return @{
             decision = 'block'
-            reason = '[bounce:auto] $model-bounce ' + "检测到本轮型号或署名偏离所选 $target/$effort。核对仍为该设置后自动执行一次 Sol Low 往返，原任务已完成则仅恢复。若用户改选或叫停，跳过恢复。"
+            reason = '[bounce:auto] $model-bounce ' + "检测到本轮型号或署名偏离所选 $target/$effort。暂停原任务，核对仍为该设置后执行一次 Sol Low 往返。恢复后只续做未完成部分。若用户改选或叫停，跳过恢复。"
         }
     }
 }

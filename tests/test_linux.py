@@ -14,8 +14,10 @@ ASTRA, SOL = "gpt-6.3-astra", "gpt-6.2-sol"
 
 
 class LinuxTests(unittest.TestCase):
+    prefix = "bounce ' $ "
+
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="bounce ' $ ")
+        temp = tempfile.TemporaryDirectory(prefix=self.prefix)
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.script = self.root / "model_bounce.py"
@@ -62,6 +64,94 @@ class LinuxTests(unittest.TestCase):
         else:
             self.assertEqual(result, {})
         self.assertEqual(before, self.queue.read_bytes() if self.queue.exists() else None)
+
+    def desktop_start(self, actual=ASTRA):
+        self.log.write_text("")
+        self.record("event_msg", type="task_started", turn_id=self.tid)
+        self.record("response_item", role="developer", type="message", content=[])
+        self.turn(actual, "max")
+        self.settings(ASTRA, "max")
+
+    def test_initial_check_and_signature(self):
+        self.desktop_start()
+        self.assertEqual(json.loads(self.cli("check"))["action"], "continue")
+        self.guard(last_assistant_message="当前模型：GPT-6.3 Astra")
+        self.guard(True, last_assistant_message="当前模型：GPT-6")
+        self.record("token_usage_record", thread_id=self.sid, turn_id=self.tid, model=SOL)
+        result = json.loads(self.cli("check"))
+        self.assertEqual((result["usageModel"], result["action"]), (SOL, "recover"))
+        self.guard(True)
+        self.assertFalse(self.queue.exists())
+
+    def test_pause_then_restore(self):
+        self.desktop_start(SOL)
+        self.record("event_msg", type="user_message", message="private request")
+        self.assertEqual(json.loads(self.cli("check"))["action"], "recover")
+        self.guard(True)
+        self.assertFalse(self.queue.exists())
+        self.settings(SOL, "low")
+        self.cli("out", ASTRA, "max")
+        old, self.tid = self.tid, str(uuid.uuid4())
+        self.turn(SOL, "low")
+        self.record("event_msg", type="user_message", message="[bounce:back] $model-bounce")
+        self.assertEqual(json.loads(self.cli("check"))["action"], "skip")
+        self.settings(ASTRA, "max")
+        self.cli("back", ASTRA, "max", old)
+        self.tid = str(uuid.uuid4())
+        self.turn(ASTRA, "max")
+        self.record("event_msg", type="user_message", message="[bounce:done] $model-bounce")
+        restored = json.loads(self.cli("check"))
+        self.assertEqual((restored["model"], restored["effort"]), (ASTRA, "max"))
+        self.assertEqual(restored["action"], "skip")
+        queued = self.queue.read_text()
+        self.assertNotIn("private request", queued)
+        self.assertEqual(queued.count("[bounce:"), 2)
+        self.assertIn("已做过的步骤不重做", queued)
+        self.assertIn("用户叫停则保持暂停", queued)
+
+    def test_late_initial_setting_or_manual_change(self):
+        self.log.write_text("")
+        self.turn(SOL, "low")
+        self.record("response_item", role="assistant", type="message", content=[])
+        self.settings(ASTRA, "max")
+        self.assertEqual(json.loads(self.cli("check"))["action"], "skip")
+        self.guard()
+        self.desktop_start(SOL)
+        self.settings(ASTRA, "high")
+        self.settings(ASTRA, "max")
+        self.assertEqual(json.loads(self.cli("check"))["action"], "skip")
+        self.guard()
+        self.record("event_msg", type="task_started", turn_id=str(uuid.uuid4()))
+        self.cli("check", ok=False)
+        self.guard()
+
+    def test_startup_only_no_transcript(self):
+        event = dict(hook_event_name="SessionStart", source="startup", session_id=self.sid,
+                     transcript_path=None, prompt="private request")
+        result = json.loads(self.cli("guard", stdin=json.dumps(event)))
+        self.assertEqual(list(result), ["hookSpecificOutput"])
+        extra = result["hookSpecificOutput"]
+        self.assertEqual(extra["hookEventName"], "SessionStart")
+        self.assertIn("$model-bounce", extra["additionalContext"])
+        self.assertIn("check", extra["additionalContext"])
+        self.assertNotIn("private request", extra["additionalContext"])
+        for source in ("resume", "clear", "fork", "compact"):
+            self.guard(hook_event_name="SessionStart", source=source)
+        self.guard(hook_event_name="SessionStart", source="startup", agent_type="subagent")
+        self.assertFalse(self.queue.exists())
+
+    def test_upgrade_preserves_existing_stop(self):
+        self.cli("enable")
+        config = json.loads(self.hooks.read_bytes())
+        config["hooks"].pop("SessionStart")
+        config["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": "keep"}]})
+        self.hooks.write_text(json.dumps(config))
+        self.cli("enable")
+        hooks = json.loads(self.hooks.read_bytes())["hooks"]
+        self.assertEqual(hooks["Stop"], config["hooks"]["Stop"])
+        self.assertEqual(len(hooks["SessionStart"]), 1)
+        self.assertEqual(hooks["SessionStart"][0]["matcher"], "startup")
+        self.assertEqual(hooks["SessionStart"][0]["hooks"], hooks["Stop"][0]["hooks"])
 
     def test_enable_quoted_path_and_disable(self):
         other = dict(type="command", command="keep")
@@ -180,3 +270,33 @@ class LinuxTests(unittest.TestCase):
         self.record("turn_context", turn_id=self.tid, cwd="/", model=ASTRA, effort="max")
         self.cli("read", ok=False)
         self.assertFalse(self.queue.exists())
+
+
+@unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 optional")
+class PowerShellTests(LinuxTests):
+    """Exercise the same contract on a POSIX test host with PowerShell 7."""
+    prefix = "bounce ' "
+
+    def setUp(self):
+        super().setUp()
+        for script in SOURCE.parent.glob("*.ps1"):
+            shutil.copyfile(script, self.root / script.name)
+        (self.root / "pwsh").symlink_to(shutil.which("pwsh"))
+        self.env.update(POWERSHELL_TELEMETRY_OPTOUT="1", POWERSHELL_UPDATECHECK="Off",
+                        XDG_CACHE_HOME=str(self.root), XDG_CONFIG_HOME=str(self.root))
+
+    def cli(self, step, *args, ok=True, stdin=""):
+        if step in ("enable", "disable"):
+            command = ["enable.ps1"] + (["-Disable"] if step == "disable" else [])
+        elif step == "guard":
+            command = ["guard.ps1"]
+        else:
+            command = ["hop.ps1", step]
+            if args:
+                command += ["-Model", args[0], "-Effort", args[1]]
+                if len(args) == 3:
+                    command += ["-From", args[2]]
+        proc = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", *command],
+                              input=stdin, env=self.env, cwd=self.root, text=True, capture_output=True)
+        self.assertEqual(proc.returncode == 0, ok, proc.stderr)
+        return proc.stdout
